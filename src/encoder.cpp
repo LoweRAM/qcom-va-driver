@@ -233,7 +233,7 @@ std::string find_encoder_device() {
         v4l2_capability cap{};
         bool match = false;
         if (!call(fd, VIDIOC_QUERYCAP, &cap) &&
-            (cap.device_caps & V4L2_CAP_VIDEO_M2M_MPLANE)) {
+            (((cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities) & V4L2_CAP_VIDEO_M2M_MPLANE)) {
             v4l2_fmtdesc fmt{};
             fmt.type = CAPTURE;
             while (!call(fd, VIDIOC_ENUM_FMT, &fmt)) {
