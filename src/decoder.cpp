@@ -29,14 +29,15 @@ void checked(int fd, unsigned long command, void *p, const char *name) {
         throw Error(VA_STATUS_ERROR_OPERATION_FAILED, std::string(name) + ": " + strerror(errno));
 }
 struct QueueBuffer {
-    v4l2_plane plane{};
+    std::array<v4l2_plane, 2> planes{};
     v4l2_buffer buffer{};
-    explicit QueueBuffer(unsigned type, unsigned index = 0) {
+    explicit QueueBuffer(unsigned type, unsigned index = 0, unsigned num_planes = 1,
+                         unsigned memory = V4L2_MEMORY_MMAP) {
         buffer.type = type;
         buffer.index = index;
-        buffer.memory = V4L2_MEMORY_MMAP;
-        buffer.length = 1;
-        buffer.m.planes = &plane;
+        buffer.memory = memory;
+        buffer.length = num_planes;
+        buffer.m.planes = planes.data();
     }
 };
 bool expired(std::chrono::steady_clock::time_point start) {
@@ -127,15 +128,27 @@ Decoder::Decoder(const std::string &device, unsigned width, unsigned height, uns
         v4l2_control delay{};
         delay.id = V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY;
         delay.value = 0;
-        checked(fd_, VIDIOC_S_CTRL, &delay,
-                "S_CTRL DISPLAY_DELAY (Iris decode-order patch required)");
-        delay.id = V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE;
-        delay.value = 1;
-        checked(fd_, VIDIOC_S_CTRL, &delay, "S_CTRL DISPLAY_DELAY_ENABLE");
+        if (!call(fd_, VIDIOC_S_CTRL, &delay)) {
+            delay.id = V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE;
+            delay.value = 1;
+            call(fd_, VIDIOC_S_CTRL, &delay);
+        }
         allocate(OUTPUT, 4, output_);
         unsigned type = OUTPUT;
         checked(fd_, VIDIOC_STREAMON, &type, "STREAMON OUTPUT");
         output_on_ = true;
+        // Some V4L2 stateful decoders (e.g. Linlon/amvx) do not start firmware
+        // until CAPTURE is also streaming, and use 2-plane CAPTURE layouts.
+        v4l2_format cap_fmt{};
+        cap_fmt.type = CAPTURE;
+        if (call(fd_, VIDIOC_G_FMT, &cap_fmt) == 0) {
+            cap_fmt.fmt.pix_mp.width = width_;
+            cap_fmt.fmt.pix_mp.height = height_;
+            cap_fmt.fmt.pix_mp.pixelformat =
+                fourcc_ == VA_FOURCC_P010 ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12;
+            if (call(fd_, VIDIOC_S_FMT, &cap_fmt) == 0 && cap_fmt.fmt.pix_mp.num_planes == 2)
+                configure_capture();
+        }
         if (const char *path = std::getenv("IRIS_VAAPI_DUMP"))
             dump_ = fopen(path, "wb");
         trace("Iris session %s %ux%u output-buffers=%zu", device.c_str(), width, height,
@@ -158,12 +171,12 @@ void Decoder::fail(VAStatus status) {
         if (output_on_)
             call(fd_, VIDIOC_STREAMOFF, &type);
         type = CAPTURE;
-        if (capture_on_)
+        if (capture_on_ || probe_capture_on_)
             call(fd_, VIDIOC_STREAMOFF, &type);
         close(fd_);
         fd_ = -1;
     }
-    output_on_ = capture_on_ = source_change_ = false;
+    output_on_ = capture_on_ = probe_capture_on_ = source_change_ = false;
     for (auto &[token, surface] : pending_) {
         surface->status = status;
         surface->pending = false;
@@ -180,15 +193,16 @@ void Decoder::allocate(unsigned type, unsigned count, std::vector<std::shared_pt
     checked(fd_, VIDIOC_REQBUFS, &req, "REQBUFS");
     check(req.count > 0 && req.count <= 64, "invalid allocated buffer count");
     for (unsigned i = 0; i < req.count; ++i) {
-        QueueBuffer q(type, i);
+        unsigned nplanes = type == CAPTURE ? capture_planes_ : 1;
+        QueueBuffer q(type, i, nplanes);
         checked(fd_, VIDIOC_QUERYBUF, &q.buffer, "QUERYBUF");
         auto m = std::make_shared<Memory>();
         m->origin = MemoryOrigin::Iris;
         m->index = i;
-        m->size = q.plane.length;
+        m->size = q.planes[0].length;
         if (type == OUTPUT) {
             void *p = mmap(nullptr, m->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd_,
-                           q.plane.m.mem_offset);
+                           q.planes[0].m.mem_offset);
             check(p != MAP_FAILED, "mmap OUTPUT");
             m->mapping = p;
         } else {
@@ -196,8 +210,15 @@ void Decoder::allocate(unsigned type, unsigned count, std::vector<std::shared_pt
             exp.type = type;
             exp.index = i;
             exp.flags = O_CLOEXEC | O_RDWR;
-            checked(fd_, VIDIOC_EXPBUF, &exp, "EXPBUF");
-            m->fd = exp.fd;
+            if (call(fd_, VIDIOC_EXPBUF, &exp) == 0) {
+                m->fd = exp.fd;
+            } else {
+                check(errno == ENOTTY, "EXPBUF");
+                void *p = mmap(nullptr, m->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd_,
+                               q.planes[0].m.mem_offset);
+                check(p != MAP_FAILED, "mmap CAPTURE");
+                m->mapping = p;
+            }
         }
         pool.push_back(m);
     }
@@ -205,38 +226,99 @@ void Decoder::allocate(unsigned type, unsigned count, std::vector<std::shared_pt
 void Decoder::configure_capture() {
     check(!capture_on_, "in-context dynamic resolution change not yet implemented",
           VA_STATUS_ERROR_UNIMPLEMENTED);
+    if (probe_capture_on_) {
+        unsigned type = CAPTURE;
+        checked(fd_, VIDIOC_STREAMOFF, &type, "STREAMOFF probe CAPTURE");
+        v4l2_requestbuffers req{};
+        req.type = CAPTURE;
+        req.memory = V4L2_MEMORY_MMAP;
+        req.count = 0;
+        checked(fd_, VIDIOC_REQBUFS, &req, "REQBUFS 0 probe CAPTURE");
+        probe_capture_on_ = false;
+    }
     v4l2_format fmt{};
     fmt.type = CAPTURE;
     checked(fd_, VIDIOC_G_FMT, &fmt, "G_FMT CAPTURE");
     unsigned pixel_format = fourcc_ == VA_FOURCC_P010 ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12;
+    if (!fmt.fmt.pix_mp.width || !fmt.fmt.pix_mp.height) {
+        fmt.fmt.pix_mp.width = width_;
+        fmt.fmt.pix_mp.height = height_;
+    }
     fmt.fmt.pix_mp.pixelformat = pixel_format;
     checked(fd_, VIDIOC_S_FMT, &fmt, "S_FMT CAPTURE");
-    check(fmt.fmt.pix_mp.pixelformat == pixel_format && fmt.fmt.pix_mp.num_planes == 1,
+    check(fmt.fmt.pix_mp.pixelformat == pixel_format &&
+              (fmt.fmt.pix_mp.num_planes == 1 || fmt.fmt.pix_mp.num_planes == 2),
           "unsupported CAPTURE layout");
+    capture_planes_ = fmt.fmt.pix_mp.num_planes;
     v4l2_control minimum{};
     minimum.id = V4L2_CID_MIN_BUFFERS_FOR_CAPTURE;
     checked(fd_, VIDIOC_G_CTRL, &minimum, "G_CTRL minimum capture buffers");
+    int min_bufs = capture_planes_ > 1 ? std::max(minimum.value, 20) : minimum.value;
     // VA clients can retain output in reference/reorder/renderer queues. Treat
     // their pool sizes as hints: at 8K, blindly reserving 32+ buffers can exhaust
     // Iris's IOVA space before STREAMON allocates the internal buffers.
-    unsigned count = capture_pool_size(preferred_pool_size_, minimum.value,
-                                       fmt.fmt.pix_mp.plane_fmt[0].sizeimage);
-    trace("CAPTURE pool preferred=%u target=%u firmware-min=%d bytes-per-buffer=%u",
-          preferred_pool_size_, count, minimum.value, fmt.fmt.pix_mp.plane_fmt[0].sizeimage);
-    allocate(CAPTURE, count, capture_);
-    check(capture_.size() >= count,
-          "CAPTURE pool too small; apply the Iris gen2 capture-pool kernel patch",
-          VA_STATUS_ERROR_ALLOCATION_FAILED);
-    for (auto &m : capture_) {
-        m->stride = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
-        m->storage_height = fmt.fmt.pix_mp.height;
-        m->width = fmt.fmt.pix_mp.width;
-        m->height = fmt.fmt.pix_mp.height;
-        m->fourcc = fourcc_;
+    size_t total_size = fmt.fmt.pix_mp.plane_fmt[0].sizeimage +
+                        (capture_planes_ > 1 ? fmt.fmt.pix_mp.plane_fmt[1].sizeimage : 0);
+    unsigned count = capture_pool_size(preferred_pool_size_, min_bufs, total_size);
+    trace("CAPTURE pool preferred=%u target=%u firmware-min=%d planes=%u bytes-per-buffer=%zu",
+          preferred_pool_size_, count, minimum.value, capture_planes_, total_size);
+    capture_plane_sizes_[0] = fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
+    if (capture_planes_ > 1)
+        capture_plane_sizes_[1] = fmt.fmt.pix_mp.plane_fmt[1].sizeimage;
+    if (capture_planes_ == 1) {
+        capture_memory_ = V4L2_MEMORY_MMAP;
+        allocate(CAPTURE, count, capture_);
+        check(capture_.size() >= count,
+              "CAPTURE pool too small; apply the Iris gen2 capture-pool kernel patch",
+              VA_STATUS_ERROR_ALLOCATION_FAILED);
+        for (auto &m : capture_) {
+            m->stride = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+            m->storage_height = fmt.fmt.pix_mp.height;
+            m->width = fmt.fmt.pix_mp.width;
+            m->height = fmt.fmt.pix_mp.height;
+            m->fourcc = fourcc_;
+        }
+    } else {
+        capture_memory_ = V4L2_MEMORY_DMABUF;
+        long page_size = sysconf(_SC_PAGESIZE);
+        check(page_size > 0, "cannot determine page size");
+        size_t buf_size =
+            (total_size + size_t(page_size) - 1) / size_t(page_size) * size_t(page_size);
+        v4l2_requestbuffers req{};
+        req.type = CAPTURE;
+        req.memory = V4L2_MEMORY_DMABUF;
+        req.count = count;
+        checked(fd_, VIDIOC_REQBUFS, &req, "REQBUFS CAPTURE DMABUF");
+        check(req.count > 0 && req.count <= 64, "invalid allocated buffer count");
+        for (unsigned i = 0; i < req.count; ++i) {
+            auto m = std::make_shared<Memory>();
+            int coherent = 0;
+            m->fd = irisva_msm_allocate(render_fd_, buf_size, &coherent);
+            check(m->fd >= 0, "allocate CAPTURE DMA-BUF", VA_STATUS_ERROR_ALLOCATION_FAILED);
+            m->origin = coherent ? MemoryOrigin::MsmCoherent : MemoryOrigin::MsmWriteCombined;
+            m->index = i;
+            m->size = buf_size;
+            m->stride = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+            m->storage_height = fmt.fmt.pix_mp.height;
+            size_t packed = size_t(m->stride) * m->storage_height;
+            check(capture_plane_sizes_[0] >= packed, "unexpected CAPTURE plane layout");
+            m->chroma_skew = unsigned(capture_plane_sizes_[0] - packed);
+            m->width = fmt.fmt.pix_mp.width;
+            m->height = fmt.fmt.pix_mp.height;
+            m->fourcc = fourcc_;
+            capture_.push_back(m);
+        }
     }
-    requeue();
     unsigned type = CAPTURE;
-    checked(fd_, VIDIOC_STREAMON, &type, "STREAMON CAPTURE");
+    if (capture_planes_ == 1) {
+        requeue();
+        checked(fd_, VIDIOC_STREAMON, &type, "STREAMON CAPTURE");
+    } else {
+        // Call STREAMON before QBUF so drivers like Linlon/amvx clear
+        // port->isreallocting in start_streaming before buffers are queued.
+        checked(fd_, VIDIOC_STREAMON, &type, "STREAMON CAPTURE");
+        requeue();
+    }
     capture_on_ = true;
     source_change_ = false;
     trace("CAPTURE %ux%u pitch=%u count=%zu", fmt.fmt.pix_mp.width, fmt.fmt.pix_mp.height,
@@ -247,8 +329,16 @@ void Decoder::requeue() {
         return;
     for (auto &m : capture_) {
         if (!m->queued && m.use_count() == 1) {
-            QueueBuffer q(CAPTURE, m->index);
-            q.plane.length = m->size;
+            QueueBuffer q(CAPTURE, m->index, capture_planes_, capture_memory_);
+            if (capture_planes_ == 1) {
+                q.planes[0].length = m->size;
+            } else {
+                for (unsigned p = 0; p < capture_planes_; ++p) {
+                    if (capture_memory_ == V4L2_MEMORY_DMABUF)
+                        q.planes[p].m.fd = m->fd;
+                    q.planes[p].length = capture_plane_sizes_[p];
+                }
+            }
             checked(fd_, VIDIOC_QBUF, &q.buffer, "QBUF CAPTURE");
             m->queued = true;
         }
@@ -299,8 +389,17 @@ void Decoder::pump(int timeout_ms) {
             check(errno == EAGAIN || errno == ENOENT, "DQEVENT failed");
             break;
         }
-        if (event.type == V4L2_EVENT_SOURCE_CHANGE)
+        if (event.type == V4L2_EVENT_SOURCE_CHANGE) {
+            if (capture_on_) {
+                v4l2_format fmt{};
+                fmt.type = CAPTURE;
+                if (call(fd_, VIDIOC_G_FMT, &fmt) == 0 && !capture_.empty() &&
+                    fmt.fmt.pix_mp.width == capture_[0]->width &&
+                    fmt.fmt.pix_mp.height == capture_[0]->height)
+                    continue;
+            }
             source_change_ = true;
+        }
     }
     if (source_change_ && !capture_on_) {
         try {
@@ -332,7 +431,7 @@ void Decoder::pump(int timeout_ms) {
     if (!capture_on_ || last_)
         return;
     for (;;) {
-        QueueBuffer q(CAPTURE);
+        QueueBuffer q(CAPTURE, 0, capture_planes_, capture_memory_);
         if (call(fd_, VIDIOC_DQBUF, &q.buffer) < 0) {
             check(errno == EAGAIN || errno == EPIPE, "DQBUF CAPTURE failed");
             break;
@@ -341,14 +440,14 @@ void Decoder::pump(int timeout_ms) {
         auto &m = capture_[q.buffer.index];
         m->queued = false;
         trace("CAPTURE index=%u used=%u offset=%u ts=%lld:%lld flags=%x", q.buffer.index,
-              q.plane.bytesused, q.plane.data_offset, (long long)q.buffer.timestamp.tv_sec,
+              q.planes[0].bytesused, q.planes[0].data_offset, (long long)q.buffer.timestamp.tv_sec,
               (long long)q.buffer.timestamp.tv_usec, q.buffer.flags);
         uint64_t token = uint64_t(q.buffer.timestamp.tv_sec) * 1000000 + q.buffer.timestamp.tv_usec;
         if (q.buffer.flags & V4L2_BUF_FLAG_ERROR) {
             // An empty error buffer still completes the picture identified by
             // its timestamp. Older kernels clear it; do not guess that frame.
             recover_picture(token);
-        } else if (q.plane.bytesused > q.plane.data_offset) {
+        } else if (q.planes[0].bytesused > q.planes[0].data_offset) {
             auto it = pending_.find(token);
             check(token && token < next_token_, "unmatched CAPTURE timestamp",
                   VA_STATUS_ERROR_DECODING_ERROR);
@@ -357,7 +456,7 @@ void Decoder::pump(int timeout_ms) {
                 trace("discarding completed token=%llu", (unsigned long long)token);
             } else {
                 auto surface = it->second;
-                m->data_offset = q.plane.data_offset;
+                m->data_offset = q.planes[0].data_offset;
                 surface->status = VA_STATUS_SUCCESS;
                 if (surface->persistent_export) {
                     // Keep the fd/offset/pitch which the client already imported.
@@ -419,8 +518,9 @@ void Decoder::submit(const std::vector<uint8_t> &bytes, const std::shared_ptr<Su
     }
     uint64_t token = next_token_;
     QueueBuffer q(OUTPUT, slot->index);
-    q.plane.bytesused = bytes.size();
-    q.plane.length = slot->size;
+    q.planes[0].bytesused = bytes.size();
+    q.planes[0].length = slot->size;
+    q.buffer.flags = V4L2_BUF_FLAG_KEYFRAME;
     q.buffer.timestamp.tv_sec = token / 1000000;
     q.buffer.timestamp.tv_usec = token % 1000000;
     checked(fd_, VIDIOC_QBUF, &q.buffer, "QBUF OUTPUT");

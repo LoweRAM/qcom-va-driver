@@ -219,9 +219,11 @@ class Decoder {
     int render_fd_; // Borrowed from the VA display, which outlives the decoder.
     FILE *dump_ = nullptr;
     std::mutex mutex_;
-    bool output_on_ = false, capture_on_ = false;
+    bool output_on_ = false, capture_on_ = false, probe_capture_on_ = false;
     bool source_change_ = false, last_ = false;
     unsigned width_, height_, preferred_pool_size_, fourcc_;
+    unsigned capture_planes_ = 1, capture_memory_ = 0;
+    std::array<unsigned, 2> capture_plane_sizes_{};
     VAStatus failure_ = VA_STATUS_SUCCESS;
     uint64_t next_token_ = 1;
     std::vector<std::shared_ptr<Memory>> output_, capture_;
