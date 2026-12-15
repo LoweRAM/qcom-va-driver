@@ -50,8 +50,12 @@ Memory::~Memory() {
     vulkan_registration.reset();
     if (mapping)
         munmap(mapping, size);
+    if (uv_mapping)
+        munmap(uv_mapping, uv_size);
     if (fd >= 0)
         close(fd);
+    if (uv_fd >= 0)
+        close(uv_fd);
 }
 uint8_t *Memory::map() {
     if (!mapping) {
@@ -306,6 +310,16 @@ void Decoder::configure_capture() {
             m->width = fmt.fmt.pix_mp.width;
             m->height = fmt.fmt.pix_mp.height;
             m->fourcc = fourcc_;
+            size_t uv_bytes =
+                (capture_plane_sizes_[1] + size_t(page_size) - 1) / size_t(page_size) *
+                size_t(page_size);
+            int uv_coh = 0;
+            m->uv_fd = irisva_msm_allocate(render_fd_, uv_bytes, &uv_coh);
+            check(m->uv_fd >= 0, "allocate CAPTURE UV DMA-BUF", VA_STATUS_ERROR_ALLOCATION_FAILED);
+            m->uv_size = uv_bytes;
+            void *uv_p = mmap(nullptr, m->uv_size, PROT_READ | PROT_WRITE, MAP_SHARED, m->uv_fd, 0);
+            check(uv_p != MAP_FAILED, "mmap CAPTURE UV DMA-BUF");
+            m->uv_mapping = uv_p;
             capture_.push_back(m);
         }
     }
@@ -457,6 +471,9 @@ void Decoder::pump(int timeout_ms) {
             } else {
                 auto surface = it->second;
                 m->data_offset = q.planes[0].data_offset;
+                if (m->uv_mapping)
+                    std::memcpy(m->uv_mapping, m->map() + m->chroma(),
+                                std::min(m->uv_size, m->size - m->chroma()));
                 surface->status = VA_STATUS_SUCCESS;
                 if (surface->persistent_export) {
                     // Keep the fd/offset/pitch which the client already imported.

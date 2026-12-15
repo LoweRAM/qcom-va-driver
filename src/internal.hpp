@@ -53,9 +53,9 @@ template <class... A> void trace(const char *f, A... a) {
 enum class MemoryOrigin { Unknown, MsmWriteCombined, MsmCoherent, DmaHeap, Imported, Iris };
 struct Memory {
     MemoryOrigin origin = MemoryOrigin::Unknown;
-    int fd = -1;
-    void *mapping = nullptr;
-    size_t size = 0;
+    int fd = -1, uv_fd = -1;
+    void *mapping = nullptr, *uv_mapping = nullptr;
+    size_t size = 0, uv_size = 0;
     unsigned index = 0, stride = 0, storage_height = 0, width = 0, height = 0;
     unsigned data_offset = 0, fourcc = VA_FOURCC_NV12;
     // Bytes between the end of the last whole luma row slot and the chroma

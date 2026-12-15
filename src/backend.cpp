@@ -1129,9 +1129,18 @@ API(
           "writable export requires independent storage", VA_STATUS_ERROR_UNIMPLEMENTED);
     if (!s->memory) s->memory = allocate_undecoded_surface(ctx, *s); auto m = s->memory;
     auto &desc = *static_cast<VADRMPRIMESurfaceDescriptor *>(out); desc = {};
-    desc.fourcc = m->fourcc; desc.width = s->width; desc.height = s->height; desc.num_objects = 1;
+    desc.fourcc = m->fourcc; desc.width = s->width; desc.height = s->height;
+    bool separate_uv = !(flags & VA_EXPORT_SURFACE_COMPOSED_LAYERS) && m->uv_fd >= 0;
+    desc.num_objects = separate_uv ? 2 : 1;
     desc.objects[0].fd = fcntl(m->fd, F_DUPFD_CLOEXEC, 0);
-    check(desc.objects[0].fd >= 0, "duplicate DMA-BUF fd"); if (!s->token) {
+    check(desc.objects[0].fd >= 0, "duplicate DMA-BUF fd");
+    if (separate_uv) {
+        desc.objects[1].fd = fcntl(m->uv_fd, F_DUPFD_CLOEXEC, 0);
+        check(desc.objects[1].fd >= 0, "duplicate UV DMA-BUF fd");
+        desc.objects[1].size = m->uv_size;
+        desc.objects[1].drm_format_modifier = DRM_FORMAT_MOD_LINEAR;
+    }
+    if (!s->token) {
         if (!s->persistent_export)
             trace("surface=%#x persistent GEM export (copy if later decoded)", id);
         s->persistent_export = true;
@@ -1151,8 +1160,9 @@ API(
             m->fourcc == VA_FOURCC_P010 ? DRM_FORMAT_GR1616 : DRM_FORMAT_GR88;
         for (unsigned i = 0; i < 2; ++i) {
             desc.layers[i].num_planes = 1;
+            desc.layers[i].object_index[0] = (i && separate_uv) ? 1 : 0;
             desc.layers[i].pitch[0] = m->stride;
-            desc.layers[i].offset[0] = i ? m->chroma() : m->data_offset;
+            desc.layers[i].offset[0] = i ? (separate_uv ? 0 : m->chroma()) : m->data_offset;
         }
     } else {
         desc.num_layers = 1;
