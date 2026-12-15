@@ -1,3 +1,11 @@
+qcom-va-driver (1.2.0-1+k3.1) resolute; urgency=medium
+
+  * Enable riscv64 and Linlon/amvx V4L2 M2M support for SpacemiT K3.
+  * Install powervr_drv_video.so symlink for PowerVR DRM render nodes.
+  * Disable gpu_copy and vulkan_vpp in deb build.
+
+ -- Alex Lowe <alex.lowe@canonical.com>  Mon, 14 Dec 2026 19:56:00 -0500
+
 qcom-va-driver (1.2.0-1) unstable; urgency=medium
 
   * Add HEVC Main10 encoding from P010 input when Iris supports it.

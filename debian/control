@@ -3,8 +3,7 @@ Section: video
 Priority: optional
 Maintainer: Xilin Wu <sophon@radxa.com>
 Build-Depends: debhelper-compat (= 13), meson (>= 0.61), ninja-build, pkg-config,
- libva-dev, libdrm-dev, libegl-dev, libgles-dev, libgbm-dev, libvulkan-dev,
- glslang-tools
+ libva-dev, libdrm-dev
 Standards-Version: 4.7.0
 Rules-Requires-Root: no
 Homepage: https://github.com/radxa-pkg/qcom-va-driver
@@ -12,7 +11,7 @@ Vcs-Git: https://github.com/radxa-pkg/qcom-va-driver.git
 Vcs-Browser: https://github.com/radxa-pkg/qcom-va-driver
 
 Package: qcom-va-driver
-Architecture: arm64
+Architecture: arm64 riscv64
 Depends: ${shlibs:Depends}, ${misc:Depends}
 Recommends: mesa-vulkan-drivers
 Provides: va-driver, libva-v4l2

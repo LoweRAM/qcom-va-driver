@@ -6,7 +6,7 @@ export DEB_BUILD_MAINT_OPTIONS = hardening=+all
 	dh $@ --buildsystem=meson
 
 override_dh_auto_configure:
-	dh_auto_configure -- -Dgpu_copy=enabled -Dcdsp_vpp=disabled -Dvulkan_vpp=enabled
+	dh_auto_configure -- -Dgpu_copy=disabled -Dcdsp_vpp=disabled -Dvulkan_vpp=disabled
 
 override_dh_auto_install:
 	dh_auto_install

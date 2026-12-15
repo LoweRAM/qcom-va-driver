@@ -92,9 +92,16 @@ shared_library(
   install_dir: driver_install_dir,
 )
 
-# libva falls back to the DRM driver name on Qualcomm MSM devices.
+# libva falls back to the DRM driver name on Qualcomm MSM and PowerVR devices.
 install_symlink(
   'msm_drv_video.so',
+  pointing_to: 'qcom_drv_video.so',
+  install_dir: driver_install_dir,
+  install_tag: 'runtime',
+)
+
+install_symlink(
+  'powervr_drv_video.so',
   pointing_to: 'qcom_drv_video.so',
   install_dir: driver_install_dir,
   install_tag: 'runtime',
